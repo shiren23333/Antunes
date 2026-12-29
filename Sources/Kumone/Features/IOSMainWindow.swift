@@ -55,6 +55,12 @@ private var isIOS16System: Bool {
 /// 整窗（5 个 tab 页面 + 玻璃底栏）重算导致滑动掉帧。
 private final class BottomBarMinimizeModel: ObservableObject {
     @Published var progress: CGFloat = 0
+    /// smoothstep 缓动后的进度：起步/收尾慢、中段快，
+    /// 避免线性映射下底栏收缩生硬、松手吸附跳变。
+    var easedProgress: CGFloat {
+        let p = min(1, max(0, progress))
+        return p * p * (3 - 2 * p)
+    }
     // 拖动起点不发布：放根 @State 会在每次拖动开始时整窗更新一次。
     var dragStartProgress: CGFloat?
     var dragStartTranslation: CGFloat = 0
@@ -66,38 +72,54 @@ private struct BottomBarWholeMinimize: ViewModifier {
     let enabled: Bool
     func body(content: Content) -> some View {
         content
-            .scaleEffect(enabled ? 1 - 0.18 * model.progress : 1, anchor: .bottom)
-            .opacity(enabled ? 1 - 0.08 * model.progress : 1)
+            .scaleEffect(enabled ? 1 - 0.18 * model.easedProgress : 1, anchor: .bottom)
+            .opacity(enabled ? 1 - 0.08 * model.easedProgress : 1)
     }
 }
 
 /// 控制条：缩小保留，横屏平移到屏幕中心，竖屏下移到底栏行。
+/// 宽度随进度收缩到内容宽（封面+歌名+四按钮），最小化形态是
+/// 居中小胶囊，不再保留展开态的整段宽度。
 private struct BottomBarPlayerMinimize: ViewModifier {
     @ObservedObject var model: BottomBarMinimizeModel
     let horizontal: Bool
     let centerShift: CGFloat
     let dropShift: CGFloat
+    let expandedWidth: CGFloat
+    let minimizedWidth: CGFloat
     func body(content: Content) -> some View {
+        let p = model.easedProgress
         content
-            .scaleEffect(1 - 0.18 * model.progress, anchor: .center)
-            .offset(x: horizontal ? centerShift * model.progress : 0,
-                    y: horizontal ? 0 : dropShift * model.progress)
-            .opacity(1 - 0.08 * model.progress)
+            .frame(width: expandedWidth + (minimizedWidth - expandedWidth) * p)
+            .scaleEffect(1 - 0.12 * p, anchor: .center)
+            .offset(x: horizontal ? centerShift * p : 0,
+                    y: horizontal ? 0 : dropShift * p)
     }
 }
 
-/// 两翼（歌词胶囊/tab）：向中间收缩淡出。
+/// 两翼（歌词胶囊/tab）：向中间收缩并完全淡出。玻璃材质在
+/// GlassEffectContainer 里不完全跟随 opacity，进度过半后直接
+/// hidden 摘掉渲染，避免「词」圆钮残影叠到控制条按钮上。
 private struct BottomBarWingsMinimize: ViewModifier {
     @ObservedObject var model: BottomBarMinimizeModel
     let horizontal: Bool
     func body(content: Content) -> some View {
+        let p = model.easedProgress
         content
-            .scaleEffect(x: 1 - 0.45 * model.progress,
-                         y: 1 - 0.08 * model.progress, anchor: .center)
-            .offset(y: horizontal ? 0 : -24 * model.progress)
-            .opacity(max(0, 1 - 1.3 * model.progress))
-            .allowsHitTesting(model.progress < 0.5)
-            .accessibilityHidden(model.progress > 0.5)
+            .scaleEffect(x: 1 - 0.7 * p,
+                         y: 1 - 0.25 * p, anchor: .center)
+            .offset(y: horizontal ? 0 : -24 * p)
+            .opacity(max(0, 1 - 1.6 * p))
+            .minimizeHidden(p > 0.72)
+            .allowsHitTesting(p < 0.3)
+            .accessibilityHidden(p > 0.3)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func minimizeHidden(_ isHidden: Bool) -> some View {
+        if isHidden { hidden() } else { self }
     }
 }
 
@@ -149,7 +171,7 @@ private struct IOSPlaybackWindow: View {
         // 已在终态不重复发布，避免切 tab 等场景无谓整树更新。
         guard bottomBarModel.progress != target || bottomBarHidden != hidden else { return }
         if bottomBarModel.progress != target {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                 bottomBarModel.progress = target
             }
         }
@@ -606,7 +628,7 @@ private struct IOSPlaybackWindow: View {
         }
         .coordinateSpace(name: "tabViewport")
         .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
+            DragGesture(minimumDistance: 8)
                 .updating($bottomBarDragging) { _, state, _ in if !state { state = true } }
                 .onChanged { value in
                     guard !usesSafariBottomBarMode, player.miniPlayerTrack != nil else { return }
@@ -614,13 +636,13 @@ private struct IOSPlaybackWindow: View {
                         bottomBarModel.dragStartProgress = bottomBarModel.progress
                         bottomBarModel.dragStartTranslation = value.translation.height
                     }
-                    guard abs(value.translation.height) > abs(value.translation.width) * 1.5 else { return }
-                    // 上滑实时收缩，下滑实时展开，120pt 位移走满程；
+                    guard abs(value.translation.height) > abs(value.translation.width) * 1.2 else { return }
+                    // 上滑实时收缩，下滑实时展开，100pt 位移走满程；
                     // 用相对起点位移，先横后纵不跳变。
                     let dy = value.translation.height - bottomBarModel.dragStartTranslation
                     let start = bottomBarModel.dragStartProgress ?? bottomBarModel.progress
                     // 量化到约 0.5pt 步进并跳过相同值，减少发布次数。
-                    let raw = min(1, max(0, start - dy / 120))
+                    let raw = min(1, max(0, start - dy / 100))
                     let next = (raw * 240).rounded() / 240
                     guard next != bottomBarModel.progress else { return }
                     var t = Transaction(); t.disablesAnimations = true
@@ -944,7 +966,6 @@ private struct IOSPlaybackWindow: View {
                                          overlayHeight: horizontal || playerOnly ? barHeight : nil,
                                          morphNamespace: horizontal ? barGlass : nil)
                             .nowPlayingTransitionSource(in: nowPlayingTransition)
-                            .frame(width: horizontal ? playerWidth : nil)
                             // 把播放条中线报给详情页，横屏封面据此决定高度。
                             .background {
                                 GeometryReader { proxy in
@@ -960,8 +981,14 @@ private struct IOSPlaybackWindow: View {
                             .modifier(BottomBarPlayerMinimize(
                                 model: bottomBarModel,
                                 horizontal: horizontal,
-                                centerShift: max(0, size.width / 2 - playerWidth / 2 - sideInset),
-                                dropShift: barHeight + Theme.Layout.FloatingChrome.barSpacing))
+                                centerShift: max(0, size.width / 2
+                                    - min(horizontal ? playerWidth : size.width - sideInset * 2,
+                                          settings.miniPlayerTrackButtonsEnabled ? 348 : 264) / 2
+                                    - sideInset),
+                                dropShift: barHeight + Theme.Layout.FloatingChrome.barSpacing,
+                                expandedWidth: horizontal ? playerWidth : size.width - sideInset * 2,
+                                minimizedWidth: min(horizontal ? playerWidth : size.width - sideInset * 2,
+                                                    settings.miniPlayerTrackButtonsEnabled ? 348 : 264)))
                             .zIndex(1)
                     }
 
