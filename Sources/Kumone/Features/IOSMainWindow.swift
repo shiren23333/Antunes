@@ -50,6 +50,57 @@ private var isIOS16System: Bool {
     return true
 }
 
+/// 底栏最小化进度单独成模型：滚动拖动每帧变化，只让底栏变换
+/// modifier 订阅它。根视图用 @State 持引用（不订阅），避免每帧
+/// 整窗（5 个 tab 页面 + 玻璃底栏）重算导致滑动掉帧。
+private final class BottomBarMinimizeModel: ObservableObject {
+    @Published var progress: CGFloat = 0
+    // 拖动起点不发布：放根 @State 会在每次拖动开始时整窗更新一次。
+    var dragStartProgress: CGFloat?
+    var dragStartTranslation: CGFloat = 0
+}
+
+/// 整排轻缩（双栏/竖排/实体/Safari dock）。
+private struct BottomBarWholeMinimize: ViewModifier {
+    @ObservedObject var model: BottomBarMinimizeModel
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(enabled ? 1 - 0.18 * model.progress : 1, anchor: .bottom)
+            .opacity(enabled ? 1 - 0.08 * model.progress : 1)
+    }
+}
+
+/// 控制条：缩小保留，横屏平移到屏幕中心，竖屏下移到底栏行。
+private struct BottomBarPlayerMinimize: ViewModifier {
+    @ObservedObject var model: BottomBarMinimizeModel
+    let horizontal: Bool
+    let centerShift: CGFloat
+    let dropShift: CGFloat
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(1 - 0.18 * model.progress, anchor: .center)
+            .offset(x: horizontal ? centerShift * model.progress : 0,
+                    y: horizontal ? 0 : dropShift * model.progress)
+            .opacity(1 - 0.08 * model.progress)
+    }
+}
+
+/// 两翼（歌词胶囊/tab）：向中间收缩淡出。
+private struct BottomBarWingsMinimize: ViewModifier {
+    @ObservedObject var model: BottomBarMinimizeModel
+    let horizontal: Bool
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(x: 1 - 0.45 * model.progress,
+                         y: 1 - 0.08 * model.progress, anchor: .center)
+            .offset(y: horizontal ? 0 : -24 * model.progress)
+            .opacity(max(0, 1 - 1.3 * model.progress))
+            .allowsHitTesting(model.progress < 0.5)
+            .accessibilityHidden(model.progress > 0.5)
+    }
+}
+
 private struct IOSPlaybackWindow: View {
     @ObservedObject var player: PlayerService
     init(player: PlayerService) {
@@ -73,9 +124,7 @@ private struct IOSPlaybackWindow: View {
     /// 滚动时最小化工具栏：0 展开、1 隐藏，拖动中实时跟随手指位移，
     /// 松手按阈值吸附。bottomBarHidden 为吸附后的终态。
     @State private var bottomBarHidden = false
-    @State private var bottomBarHideProgress: CGFloat = 0
-    @State private var bottomBarDragStartProgress: CGFloat?
-    @State private var bottomBarDragStartTranslation: CGFloat = 0
+    @State private var bottomBarModel = BottomBarMinimizeModel()
     @GestureState private var bottomBarDragging = false
     /// Safari 底栏模式已有自己的折叠/原生最小化，新拖动在该模式禁用，
     /// 避免双手势叠加与原生 tabBarMinimizeBehavior 冲突。
@@ -92,21 +141,27 @@ private struct IOSPlaybackWindow: View {
         settings.appearance.colorScheme ?? systemColorScheme
     }
 
+    /// Safari 式最小化吸附：拖动中 progress 直接赋值实时跟手（无隐式动画），
+    /// 松手同步 spring 吸附到展开/最小化；clearance 终态延后到视觉动画后
+    /// 再更新，避免同事务改 ScrollView inset 吞掉底栏动画。
     private func applyBottomBarSnap(hidden: Bool) {
-        withAnimation(.easeInOut(duration: 0.25)) {
-            bottomBarHideProgress = hidden ? 1 : 0
-            bottomBarHidden = hidden
+        let target: CGFloat = hidden ? 1 : 0
+        // 已在终态不重复发布，避免切 tab 等场景无谓整树更新。
+        guard bottomBarModel.progress != target || bottomBarHidden != hidden else { return }
+        if bottomBarModel.progress != target {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                bottomBarModel.progress = target
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            if (bottomBarModel.progress > 0.5) == hidden, bottomBarHidden != hidden {
+                bottomBarHidden = hidden
+            }
         }
     }
 
-    /// 手势结束后的吸附延后到下一 runloop：@GestureState 同一帧复位
-    /// 产生的无动画 transaction 会打断 withAnimation，真机表现为突变。
     private func snapBottomBar(hidden: Bool, afterGesture: Bool = false) {
-        if afterGesture {
-            DispatchQueue.main.async { applyBottomBarSnap(hidden: hidden) }
-        } else {
-            applyBottomBarSnap(hidden: hidden)
-        }
+        applyBottomBarSnap(hidden: hidden)
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceTabMotion
@@ -552,22 +607,27 @@ private struct IOSPlaybackWindow: View {
         .coordinateSpace(name: "tabViewport")
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
-                .updating($bottomBarDragging) { _, state, _ in state = true }
+                .updating($bottomBarDragging) { _, state, _ in if !state { state = true } }
                 .onChanged { value in
-                    guard !usesSafariBottomBarMode else { return }
-                    if bottomBarDragStartProgress == nil {
-                        bottomBarDragStartProgress = bottomBarHideProgress
-                        bottomBarDragStartTranslation = value.translation.height
+                    guard !usesSafariBottomBarMode, player.miniPlayerTrack != nil else { return }
+                    if bottomBarModel.dragStartProgress == nil {
+                        bottomBarModel.dragStartProgress = bottomBarModel.progress
+                        bottomBarModel.dragStartTranslation = value.translation.height
                     }
                     guard abs(value.translation.height) > abs(value.translation.width) * 1.5 else { return }
-                    // 上滑实时收缩，下滑实时展开，180pt 位移走满程（太短快滑瞬间饱和像突变）；
+                    // 上滑实时收缩，下滑实时展开，120pt 位移走满程；
                     // 用相对起点位移，先横后纵不跳变。
-                    let dy = value.translation.height - bottomBarDragStartTranslation
-                    let start = bottomBarDragStartProgress ?? bottomBarHideProgress
-                    bottomBarHideProgress = min(1, max(0, start - dy / 180))
+                    let dy = value.translation.height - bottomBarModel.dragStartTranslation
+                    let start = bottomBarModel.dragStartProgress ?? bottomBarModel.progress
+                    // 量化到约 0.5pt 步进并跳过相同值，减少发布次数。
+                    let raw = min(1, max(0, start - dy / 120))
+                    let next = (raw * 240).rounded() / 240
+                    guard next != bottomBarModel.progress else { return }
+                    var t = Transaction(); t.disablesAnimations = true
+                    withTransaction(t) { bottomBarModel.progress = next }
                 }
                 .onEnded { value in
-                    bottomBarDragStartProgress = nil
+                    bottomBarModel.dragStartProgress = nil
                     guard !usesSafariBottomBarMode else { return }
                     let dy = value.translation.height
                     guard abs(dy) > abs(value.translation.width) * 1.5 else {
@@ -576,7 +636,7 @@ private struct IOSPlaybackWindow: View {
                     }
                     // 松手吸附：过半或甩动方向决定终态。
                     let predicted = value.predictedEndTranslation.height
-                    let hide = bottomBarHideProgress > 0.5 || predicted < -160
+                    let hide = bottomBarModel.progress > 0.5 || predicted < -160
                     snapBottomBar(hidden: hide && predicted < 160, afterGesture: true)
                 }
         )
@@ -586,9 +646,9 @@ private struct IOSPlaybackWindow: View {
             // onEnded 已执行则起点已清不重复 snap；手势被取消才兜底。
             guard !dragging else { return }
             DispatchQueue.main.async {
-                guard bottomBarDragStartProgress != nil else { return }
-                bottomBarDragStartProgress = nil
-                applyBottomBarSnap(hidden: bottomBarHideProgress > 0.5)
+                guard bottomBarModel.dragStartProgress != nil else { return }
+                bottomBarModel.dragStartProgress = nil
+                applyBottomBarSnap(hidden: bottomBarModel.progress > 0.5)
             }
         }
         // 曲目结束/底栏组成变化时重置隐藏，避免无底栏可恢复的残留状态。
@@ -683,11 +743,7 @@ private struct IOSPlaybackWindow: View {
                         .frame(maxWidth: 640)
                         .padding(.horizontal, 18)
                         .padding(.bottom, 6)
-                        .offset(y: bottomBarHideProgress * 240)
-                        .opacity(1 - bottomBarHideProgress)
-                        .allowsHitTesting(bottomBarHideProgress < 0.5)
-                        .accessibilityHidden(bottomBarHideProgress > 0.5)
-                        .animation(.easeOut(duration: 0.18), value: bottomBarHideProgress)
+                        .modifier(BottomBarWholeMinimize(model: bottomBarModel, enabled: true))
                         .frame(maxWidth: .infinity)
                         .modifier(IOS26DockColorSync(colorScheme: resolvedColorScheme))
                 }
@@ -833,9 +889,10 @@ private struct IOSPlaybackWindow: View {
             // clearance 只跟吸附终态走，不随拖动每帧插值：环境值每帧变化
             // 会让所有页面整树重布局，滚动中表现为内容跳/卡。吸附时与
             // 底栏同一动画补位一次即可。私聊页 fullClearance=0 不反向生长。
-            let clearance = fullClearance <= Theme.Layout.scrollBreathingMargin
-                ? fullClearance
-                : (bottomBarHidden ? Theme.Layout.scrollBreathingMargin : fullClearance)
+            // clearance 恒定不随最小化变化：环境值变化会让所有页面
+            // 重布局并修正滚动偏移，滚动中表现为跳/卡。最小化后底部
+            // 多留一点呼吸空间无妨。
+            let clearance = fullClearance
 
             ZStack {
                 // 最底层永远是当前板块的底色：即使某一帧所有页面都被 opacity 置 0
@@ -898,6 +955,14 @@ private struct IOSPlaybackWindow: View {
                                 }
                             }
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                            // 控制条居中保留：最小化时缩小成居中小胶囊不消失。
+                            // 横屏从左侧平移到屏幕中心；竖屏下移到原底栏行位置。
+                            .modifier(BottomBarPlayerMinimize(
+                                model: bottomBarModel,
+                                horizontal: horizontal,
+                                centerShift: max(0, size.width / 2 - playerWidth / 2 - sideInset),
+                                dropShift: barHeight + Theme.Layout.FloatingChrome.barSpacing))
+                            .zIndex(1)
                     }
 
                     if showsBottomBar {
@@ -914,6 +979,8 @@ private struct IOSPlaybackWindow: View {
                             }
                         }
                         .frame(width: equalWidth ? playerWidth : nil, height: barHeight)
+                        // 两翼（歌词胶囊左/tab右）向中间控制条收缩淡出。
+                        .modifier(BottomBarWingsMinimize(model: bottomBarModel, horizontal: horizontal))
                     }
                 }
                 // 横屏时播放控制器就在底栏左边一格，让它和歌词/板块胶囊进同一个
@@ -925,12 +992,11 @@ private struct IOSPlaybackWindow: View {
                 }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                // 滚动时最小化：底栏实时跟随手指滑出/滑回。
-                .offset(y: bottomBarHideProgress * 240)
-                .opacity(1 - bottomBarHideProgress)
-                .allowsHitTesting(bottomBarHideProgress < 0.5)
-                .accessibilityHidden(bottomBarHideProgress > 0.5)
-                .animation(.easeOut(duration: 0.18), value: bottomBarHideProgress)
+                // 滚动时最小化：收缩成居中小胶囊保留，不完全隐藏。
+                // 常规底栏的部件级变换在上面；双栏/竖排/实体底栏整排轻缩。
+                .modifier(BottomBarWholeMinimize(
+                    model: bottomBarModel,
+                    enabled: dualBar || verticalTabBar || solidTabBar))
                 .modifier(IOS26DockColorSync(colorScheme: resolvedColorScheme))
                 .animation(
                     isIOS16System
@@ -4101,15 +4167,6 @@ struct IOSLibraryView: View {
         }
     }
 
-    /// 横屏分栏内容最小高度：撑满栏高并垂直居中。内容末尾的
-    /// PlayerClearanceSpacer 高度正好抵消底栏 clearance，居中点落在
-    /// 底栏上方可用区的正中；内容更高时照常栏内滚动，最后一项靠
-    /// spacer 滚出底栏。竖屏（.all）不套。
-    private func splitCenteredMinHeight(columns: HomeColumn, splitHeight: CGFloat) -> CGFloat? {
-        guard columns != .all, splitHeight > 0 else { return nil }
-        return splitHeight - libraryColumnInsets(columns).top * 2
-    }
-
     /// 横屏分栏表头统一高度：右栏表头带排序/+按钮比左栏纯文字高，
     /// 不统一则两栏首卡顶部错位。
     private static let splitSectionHeaderHeight: CGFloat = 44
@@ -4169,14 +4226,11 @@ struct IOSLibraryView: View {
     }
 
     @available(iOS 18.0, *)
+    @ViewBuilder
     private func glassLibraryPre26(columns: HomeColumn, splitHeight: CGFloat = 0, solidCard: Bool = false) -> some View {
-        ScrollView {
-            // 横屏分栏固定表头：标题钉住，滑动只滑列表卡片。
-            LazyVStack(alignment: .leading, spacing: columns == .all ? 22 : 10,
-                       pinnedViews: columns == .all ? [] : [.sectionHeaders]) {
-                // 横屏分栏：两栏相同顶部占位+顶部锚点对齐，内容超高时栏内滚动。
-                if columns != .all { Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight)) }
-                ForEach(sections: librarySections(columns: columns)) { section in
+        // 横屏分栏：表头放在滚动区外真正固定（pinnedViews 在
+        // LazyVStack 外层 frame/padding 下真机不生效），滑动只滑列表卡片。
+        let sectionsContent = ForEach(sections: librarySections(columns: columns)) { section in
                     if !section.content.isEmpty {
                         let baseRowHeight = section.containerValues.libraryRowMinHeight ?? (section.header.isEmpty ? 44 : 54)
                         let rowMinHeight = columns == .all ? baseRowHeight : min(baseRowHeight, 46)
@@ -4211,24 +4265,42 @@ struct IOSLibraryView: View {
                                 cardView
                             }
                         } else {
-                            Section {
-                                cardView
-                            } header: {
-                                // 固定表头带毛玻璃底，列表从下面滑过不穿透遮挡。
-                                headerView
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.ultraThinMaterial)
+                            // 表头在滚动区外固定，列表卡片在区内滚动；
+                            // clearance 进滚动内容，最后一项滚出底栏不被遮挡。
+                            VStack(alignment: .leading, spacing: 10) {
+                                if !section.header.isEmpty {
+                                    headerView
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(height: Self.splitSectionHeaderHeight)
+                                }
+                                ScrollView {
+                                    VStack(spacing: 10) {
+                                        cardView
+                                        PlayerClearanceSpacer()
+                                    }
+                                }
                             }
+                            .frame(maxHeight: .infinity, alignment: .top)
                         }
                     }
                 }
-                // 分栏也把 clearance 放进滚动内容：safeAreaInset 在
-                // GeometryReader+HStack 分栏里不调整 ScrollView 内容边距，
-                // 最后一项会被底栏盖住且滚不出来。
-                PlayerClearanceSpacer()
+        if columns == .all {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    sectionsContent
+                    PlayerClearanceSpacer()
+                }
+                .padding(libraryColumnInsets(columns))
             }
-            .frame(minHeight: splitCenteredMinHeight(columns: columns, splitHeight: splitHeight), alignment: columns == .all ? .center : .top)
+        } else {
+            // 两栏相同顶部占位+顶部锚点对齐；表头固定在滚动区外，
+            // 各板块等分栏高、列表区内滚动。
+            VStack(alignment: .leading, spacing: 10) {
+                Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight))
+                sectionsContent
+            }
             .padding(libraryColumnInsets(columns))
+            .frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
@@ -4258,15 +4330,20 @@ struct IOSLibraryView: View {
         .background { pre26GlassCardBackground }
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         if pinned && hasHeader {
-            // 横屏分栏固定表头：标题钉住，滑动只滑列表卡片；
-            // 毛玻璃底防列表从下面滑过穿透遮挡。
-            Section {
-                cardView
-            } header: {
+            // 横屏分栏：表头在滚动区外固定，列表卡片区内滚动，
+            // clearance 进滚动内容防底栏遮挡。
+            VStack(alignment: .leading, spacing: 10) {
                 headerView
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.ultraThinMaterial)
+                    .frame(height: Self.splitSectionHeaderHeight)
+                ScrollView {
+                    VStack(spacing: 10) {
+                        cardView
+                        PlayerClearanceSpacer()
+                    }
+                }
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if hasHeader { headerView }
@@ -4275,12 +4352,10 @@ struct IOSLibraryView: View {
         }
     }
 
+    @ViewBuilder
     private func legacyGlassLibrary(columns: HomeColumn, splitHeight: CGFloat = 0) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: columns == .all ? 22 : 10,
-                       pinnedViews: columns == .all ? [] : [.sectionHeaders]) {
-                // 横屏分栏：两栏相同顶部占位+顶部锚点对齐，内容超高时栏内滚动。
-                if columns != .all { Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight)) }
+        // 横屏分栏：表头在滚动区外固定（见 legacyGlassSection），滑动只滑列表。
+        let sectionsContent = Group {
                 // 横屏分栏不放头像信息卡，竖屏保留。
                 if columns == .all {
                     legacyGlassSection(showsChevron: false, rowMinHeight: 44, hasHeader: false) {
@@ -4436,13 +4511,24 @@ struct IOSLibraryView: View {
                     }
                 }
 
-                // 分栏也把 clearance 放进滚动内容：safeAreaInset 在
-                // GeometryReader+HStack 分栏里不调整 ScrollView 内容边距，
-                // 最后一项会被底栏盖住且滚不出来。
-                PlayerClearanceSpacer()
+        }
+        if columns == .all {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    sectionsContent
+                    PlayerClearanceSpacer()
+                }
+                .padding(libraryColumnInsets(columns))
             }
-            .frame(minHeight: splitCenteredMinHeight(columns: columns, splitHeight: splitHeight), alignment: columns == .all ? .center : .top)
+        } else {
+            // 两栏相同顶部占位+顶部锚点对齐；表头固定在滚动区外，
+            // 各板块等分栏高、列表区内滚动。
+            VStack(alignment: .leading, spacing: 10) {
+                Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight))
+                sectionsContent
+            }
             .padding(libraryColumnInsets(columns))
+            .frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
@@ -4650,15 +4736,11 @@ struct IOSLibraryView: View {
     }
 
     @available(iOS 26.0, *)
+    @ViewBuilder
     private func glassLibrary(columns: HomeColumn, splitHeight: CGFloat = 0) -> some View {
         // One glass surface per section, but no shared List row that can activate multiple links.
-        ScrollView {
-            // 横屏分栏固定表头：标题钉住，滑动只滑列表卡片。
-            LazyVStack(alignment: .leading, spacing: columns == .all ? 22 : 10,
-                       pinnedViews: columns == .all ? [] : [.sectionHeaders]) {
-                // 横屏分栏：两栏相同顶部占位+顶部锚点对齐，内容超高时栏内滚动。
-                if columns != .all { Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight)) }
-                ForEach(sections: librarySections(columns: columns)) { section in
+        // 横屏分栏：表头放在滚动区外真正固定（pinnedViews 真机不生效），滑动只滑列表卡片。
+        let sectionsContent = ForEach(sections: librarySections(columns: columns)) { section in
                     if !section.content.isEmpty {
                         let baseRowHeight = section.containerValues.libraryRowMinHeight ?? (section.header.isEmpty ? 44 : 54)
                         let rowMinHeight = columns == .all ? baseRowHeight : min(baseRowHeight, 46)
@@ -4686,24 +4768,42 @@ struct IOSLibraryView: View {
                                 cardView
                             }
                         } else {
-                            Section {
-                                cardView
-                            } header: {
-                                // 固定表头带毛玻璃底，列表从下面滑过不穿透遮挡。
-                                headerView
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.ultraThinMaterial)
+                            // 表头在滚动区外固定，列表卡片在区内滚动；
+                            // clearance 进滚动内容，最后一项滚出底栏不被遮挡。
+                            VStack(alignment: .leading, spacing: 10) {
+                                if !section.header.isEmpty {
+                                    headerView
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(height: Self.splitSectionHeaderHeight)
+                                }
+                                ScrollView {
+                                    VStack(spacing: 10) {
+                                        cardView
+                                        PlayerClearanceSpacer()
+                                    }
+                                }
                             }
+                            .frame(maxHeight: .infinity, alignment: .top)
                         }
                     }
                 }
-                // 分栏也把 clearance 放进滚动内容：safeAreaInset 在
-                // GeometryReader+HStack 分栏里不调整 ScrollView 内容边距，
-                // 最后一项会被底栏盖住且滚不出来。
-                PlayerClearanceSpacer()
+        if columns == .all {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    sectionsContent
+                    PlayerClearanceSpacer()
+                }
+                .padding(libraryColumnInsets(columns))
             }
-            .frame(minHeight: splitCenteredMinHeight(columns: columns, splitHeight: splitHeight), alignment: columns == .all ? .center : .top)
+        } else {
+            // 两栏相同顶部占位+顶部锚点对齐；表头固定在滚动区外，
+            // 各板块等分栏高、列表区内滚动。
+            VStack(alignment: .leading, spacing: 10) {
+                Color.clear.frame(height: splitTopSpacerHeight(splitHeight: splitHeight))
+                sectionsContent
+            }
             .padding(libraryColumnInsets(columns))
+            .frame(maxHeight: .infinity, alignment: .top)
         }
     }
 
